@@ -5,7 +5,8 @@ Each input line is either:
   * a DOI (or doi.org URL) -> first looked up via the Unpaywall API for an
     open-access PDF; on a miss, the DOI is resolved to the publisher page
     and the PDF link is dug out of it (e.g. doi.org -> IEEE abstract ->
-    stamp.jsp -> iframe PDF), which works on an IP-authenticated network; or
+    stamp.jsp -> iframe PDF, or doi.org -> ACS landing -> /doi/pdf/<doi>),
+    which works on an IP-authenticated network; or
   * any other URL -> downloaded directly.
 
 Direct URLs are handled in a way that copes with publisher "viewer" pages
@@ -18,28 +19,59 @@ it in an <iframe>/<frame>/<object>. The script:
   4. reuses one cookie jar across both requests, so an IP-authenticated
      institutional session (run this from inside that network) carries over.
 
+Some publishers (e.g. ACS / pubs.acs.org) sit behind a Cloudflare bot wall
+that fingerprints the TLS handshake, so a scripted HTTP client is rejected
+even with a valid clearance cookie. For these, the script falls back to a
+headless Chrome: it loads the article landing page (where the non-interactive
+JS challenge auto-clears), then runs a same-origin fetch() of the PDF from
+inside that page, so the bytes come down over the browser's own fingerprint
+and cookies. Enabled by default when Chrome/Chromium is installed; disable
+with --no-browser. Publisher PDF/landing URL patterns live in
+publisher_pdf_url() / publisher_landing_url() -- add a registrant there to
+extend coverage.
+
 It never bypasses authentication or a paywall: it only fetches what the
-machine it runs on is already entitled to. A page whose PDF is built purely
-in JavaScript (a blob with no fetchable URL) cannot be scripted this way --
-use the browser's Print-to-PDF, or a headless browser, for those.
+machine it runs on is already entitled to (open PDF, or institutional IP
+auth). A page whose PDF is built purely in JavaScript (a blob with no
+fetchable URL) cannot be scripted this way -- use the browser's Print-to-PDF
+for those.
 
 Usage:
     python3 download-refs.py -f refs-dois.txt
     python3 download-refs.py 10.1186/s42500-019-0006-5
     python3 download-refs.py "https://ieeexplore.ieee.org/stamp/stamp.jsp?tp=&arnumber=6811152" lawder2014
 
-Input forms (args, or one per line in -f file; '#' starts a comment). An
-optional second token names the output file stem:
+Input forms (args, or one per line in -f file; '#' starts a comment). A
+second token may name the output file stem; it is OPTIONAL. When omitted, a
+DOI is auto-named from its Crossref metadata as
+
+    YYYYabbrvNNN-author.pdf   e.g. 10.1021/ie001035a -> 2001iecr5246-dixonetal.pdf
+
+where YYYY is the publication year, abbrv a lowercase journal/book shortform
+(initials of its significant words), NNN the article's first page (omitted
+for books), and author the first-author surname (lowercase, '+etal' when
+there is more than one author). The matching BibTeX key is PrefYY -- 3-letter
+surname prefixes plus the two-digit year (e.g. DixNij01) -- echoing the
+existing refs/ naming. Pass --bib FILE to append a re-keyed Crossref BibTeX
+entry per saved DOI.
+
     10.1109/JPROC.2014.2317451                                  lawder2014
+    10.1021/ie001035a                                           # auto-named
     https://ieeexplore.ieee.org/stamp/stamp.jsp?arnumber=7506096 wang2016
     https://doi.org/10.1186/s42500-019-0006-5                   bmc2019
 """
 import argparse
+import base64
 import http.cookiejar
 import json
 import os
 import re
+import shutil
+import socket
+import struct
+import subprocess
 import sys
+import tempfile
 import time
 import urllib.parse
 import urllib.request
@@ -166,6 +198,17 @@ def find_pdf_nav_link(html, base_url):
     if m:
         return ("https://ieeexplore.ieee.org/stamp/stamp.jsp?tp=&arnumber="
                 + m.group(1))
+    # ACS (pubs.acs.org): doi.org resolves to the landing/abstract page
+    # /doi/[abs/|full/|epdf/]<doi>; the "Open PDF" button serves the PDF
+    # from /doi/pdf/<doi>?ref=article_openPDF. There is no .pdf suffix and
+    # no download/fulltext token, so neither generic finder catches it.
+    p = urllib.parse.urlparse(base_url)
+    if p.netloc.lower().endswith("pubs.acs.org"):
+        mm = re.match(r'/doi/(?:abs/|full/|epdf/|pdf/)?(10\.\d+/.+)',
+                      p.path, flags=re.I)
+        if mm and "/doi/pdf/" not in p.path.lower():
+            return ("https://pubs.acs.org/doi/pdf/" + mm.group(1)
+                    + "?ref=article_openPDF")
     # Generic: a link mentioning pdf together with download/fulltext/render
     for mm in re.finditer(r'(?:href|src)\s*=\s*["\']([^"\']+)["\']',
                           html, flags=re.I):
@@ -217,6 +260,237 @@ def save_from_url(url, dest, referer=None, _depth=0, _seen=None):
     return ("pdf", dest) if data[:4] == b"%PDF" else ("html", dest)
 
 
+def publisher_pdf_url(doi):
+    """The direct 'download PDF' endpoint for publishers fronted by a JS /
+    Cloudflare bot wall, keyed on the DOI registrant. Returns None if unknown.
+
+    This is the URL a browser's 'Open PDF' button hits. A script can fetch it
+    only from a session the publisher's bot check has already cleared (a
+    cf_clearance cookie bound to a real browser's TLS fingerprint), so it is
+    used as a best-effort attempt and, when that fails, reported as the exact
+    URL to save by hand -- one click, no digging through the landing page."""
+    d = doi.lower()
+    if d.startswith("10.1021/"):            # American Chemical Society
+        return "https://pubs.acs.org/doi/pdf/" + doi + "?ref=article_openPDF"
+    return None
+
+
+def publisher_landing_url(doi):
+    """The article landing page on the publisher's own host (same origin as
+    publisher_pdf_url), used to clear a bot check before the PDF fetch."""
+    d = doi.lower()
+    if d.startswith("10.1021/"):            # American Chemical Society
+        return "https://pubs.acs.org/doi/" + doi
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Headless-browser fallback for publishers behind a Cloudflare/JS bot wall
+# (e.g. ACS). A scripted HTTP client is rejected even with a valid
+# cf_clearance cookie because the cookie is bound to the browser's TLS
+# fingerprint -- so the only way in is the real browser engine. We drive a
+# headless Chrome: it solves the non-interactive JS challenge on the landing
+# page itself, then a same-origin fetch() inside that page pulls the PDF with
+# the browser's own fingerprint and cookies. No stored login is needed; this
+# fetches only what the machine is already entitled to (open PDF / IP auth).
+# ---------------------------------------------------------------------------
+CHROME_BINS = ["google-chrome", "google-chrome-stable", "chromium",
+               "chromium-browser", "chrome"]
+
+
+def find_chrome():
+    for name in CHROME_BINS:
+        p = shutil.which(name)
+        if p:
+            return p
+    return None
+
+
+def _chrome_ua(binary):
+    """A real desktop-Chrome UA matching the installed major version (the
+    headless default UA says 'HeadlessChrome', which a bot check may flag)."""
+    major = "148"
+    try:
+        out = subprocess.run([binary, "--version"], capture_output=True,
+                             text=True, timeout=10).stdout
+        m = re.search(r"\b(\d+)\.\d+\.\d+", out)
+        if m:
+            major = m.group(1)
+    except Exception:
+        pass
+    return ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like "
+            "Gecko) Chrome/%s.0.0.0 Safari/537.36" % major)
+
+
+class _CDP:
+    """A tiny Chrome DevTools Protocol client over a raw RFC6455 websocket
+    (stdlib only -- no third-party deps)."""
+
+    def __init__(self, ws_url, timeout=40):
+        host = ws_url.split("/", 3)[2]
+        h, port = host.split(":")
+        path = "/" + ws_url.split("/", 3)[3]
+        self.sock = socket.create_connection((h, int(port)), timeout=timeout)
+        self.sock.settimeout(timeout)
+        key = base64.b64encode(os.urandom(16)).decode()
+        self.sock.sendall(
+            ("GET %s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\n"
+             "Connection: Upgrade\r\nSec-WebSocket-Key: %s\r\n"
+             "Sec-WebSocket-Version: 13\r\n\r\n" % (path, host, key)).encode())
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            buf += self.sock.recv(4096)
+        self._id = 0
+
+    def _send(self, obj):
+        data = json.dumps(obj).encode()
+        hdr = bytearray([0x81])
+        n = len(data)
+        if n < 126:
+            hdr.append(0x80 | n)
+        elif n < 65536:
+            hdr += bytes([0x80 | 126]) + struct.pack(">H", n)
+        else:
+            hdr += bytes([0x80 | 127]) + struct.pack(">Q", n)
+        mask = os.urandom(4)
+        hdr += mask
+        self.sock.sendall(bytes(hdr) + bytes(b ^ mask[i % 4]
+                                             for i, b in enumerate(data)))
+
+    def _exact(self, n):
+        b = b""
+        while len(b) < n:
+            c = self.sock.recv(n - len(b))
+            if not c:
+                raise ConnectionError("websocket closed")
+            b += c
+        return b
+
+    def _recv(self):
+        payload = b""
+        while True:
+            b0, b1 = self._exact(2)
+            ln = b1 & 0x7F
+            if ln == 126:
+                ln = struct.unpack(">H", self._exact(2))[0]
+            elif ln == 127:
+                ln = struct.unpack(">Q", self._exact(8))[0]
+            payload += self._exact(ln)
+            if b0 & 0x80:        # FIN
+                return payload
+
+    def call(self, method, params=None):
+        self._id += 1
+        mid = self._id
+        self._send({"id": mid, "method": method, "params": params or {}})
+        while True:
+            msg = json.loads(self._recv())
+            if msg.get("id") == mid:
+                return msg
+
+    def close(self):
+        try:
+            self.sock.close()
+        except Exception:
+            pass
+
+
+def browser_fetch_pdf(landing_url, pdf_url, dest, chrome=None, verbose=True):
+    """Fetch `pdf_url` through a headless Chrome that first clears the bot
+    check on `landing_url`. Returns True on a saved PDF. Best-effort: returns
+    False (never raises) if Chrome is missing or the page can't be cleared."""
+    chrome = chrome or find_chrome()
+    if not chrome:
+        if verbose:
+            print("    browser fallback: no Chrome/Chromium found")
+        return False
+    profile = tempfile.mkdtemp(prefix="refdl-chrome-")
+    proc = None
+    cdp = None
+    try:
+        ua = _chrome_ua(chrome)
+        proc = subprocess.Popen(
+            [chrome, "--headless=new", "--disable-gpu", "--no-sandbox",
+             "--no-first-run", "--no-default-browser-check",
+             "--disable-dev-shm-usage", "--password-store=basic",
+             "--user-data-dir=" + profile, "--user-agent=" + ua,
+             "--remote-debugging-port=0", "about:blank"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        # Chrome writes the chosen port to DevToolsActivePort once it is up.
+        port = None
+        portfile = os.path.join(profile, "DevToolsActivePort")
+        for _ in range(80):
+            if proc.poll() is not None:
+                break
+            if os.path.exists(portfile):
+                try:
+                    port = int(open(portfile).read().splitlines()[0])
+                    break
+                except Exception:
+                    pass
+            time.sleep(0.25)
+        if not port:
+            if verbose:
+                print("    browser fallback: Chrome did not start a debug port")
+            return False
+        tabs = json.load(urllib.request.urlopen(
+            "http://127.0.0.1:%d/json" % port, timeout=10))
+        page = next((t for t in tabs if t.get("type") == "page"), None)
+        if not page:
+            page = json.load(urllib.request.urlopen(
+                "http://127.0.0.1:%d/json/new" % port, timeout=10))
+        cdp = _CDP(page["webSocketDebuggerUrl"])
+        cdp.call("Page.enable")
+        cdp.call("Runtime.enable")
+        cdp.call("Page.navigate", {"url": landing_url})
+        # Wait until the Cloudflare interstitial ("Just a moment...") is gone.
+        cleared = False
+        for _ in range(40):
+            time.sleep(0.75)
+            r = cdp.call("Runtime.evaluate",
+                         {"expression": "document.title", "returnByValue": True})
+            title = (r.get("result", {}).get("result", {}).get("value") or "")
+            if title and "just a moment" not in title.lower():
+                cleared = True
+                break
+        if not cleared and verbose:
+            print("    browser fallback: bot check did not clear; trying fetch anyway")
+        # Same-origin fetch from inside the cleared page -> base64 bytes.
+        js = ("(async()=>{try{const r=await fetch(%r,{credentials:'include'});"
+              "if(!r.ok)return 'ERR:'+r.status;"
+              "const b=new Uint8Array(await r.arrayBuffer());"
+              "if(b.length>4&&!(b[0]==37&&b[1]==80))return 'NOTPDF';"  # %P
+              "let s='';for(let i=0;i<b.length;i++)s+=String.fromCharCode(b[i]);"
+              "return 'OK:'+btoa(s);}catch(e){return 'EXC:'+e;}})()") % pdf_url
+        r = cdp.call("Runtime.evaluate",
+                     {"expression": js, "awaitPromise": True,
+                      "returnByValue": True})
+        val = (r.get("result", {}).get("result", {}).get("value") or "")
+        if not val.startswith("OK:"):
+            if verbose:
+                print("    browser fallback: fetch returned %s" % (val[:40] or "nothing"))
+            return False
+        data = base64.b64decode(val[3:])
+        if data[:4] != b"%PDF":
+            return False
+        _write(dest, data)
+        return True
+    except Exception as e:
+        if verbose:
+            print("    browser fallback failed (%s)" % e)
+        return False
+    finally:
+        if cdp:
+            cdp.close()
+        if proc and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                proc.kill()
+        shutil.rmtree(profile, ignore_errors=True)
+
+
 def find_oa_pdf(doi, email):
     """Return (pdf_url, landing_url); pdf_url is None when no OA copy.
 
@@ -245,6 +519,128 @@ def find_oa_pdf(doi, email):
     return None, landing
 
 
+# ---------------------------------------------------------------------------
+# Auto-naming from bibliographic metadata (Crossref).
+# Output stem  YYYYabbrvNNN-author ; BibTeX key  PrefYY.
+#   YYYY   year of publication
+#   abbrv  lowercase journal/book shortform (initials of its significant words)
+#   NNN    first page of a journal article (omitted for books)
+#   author first-author surname, lowercase, '+etal' when there is more than one
+#   Pref   3-letter surname prefixes (Dixon,Nijemeisland -> DixNij; 3+ authors
+#          -> first prefix + initials of the rest, e.g. DixSMR), YY = year % 100
+# Matches the existing refs/ corpus (e.g. 2023fes-zhao.pdf, DixPar20.pdf).
+# ---------------------------------------------------------------------------
+CROSSREF = "https://api.crossref.org/works/{doi}"
+BIBTEX_XFORM = "https://api.crossref.org/works/{doi}/transform/application/x-bibtex"
+# Words that don't belong in a title initialism.
+_ABBR_STOP = {"of", "and", "the", "for", "in", "on", "a", "an", "to", "at",
+              "de", "amp", "part", "its"}
+
+
+def _surname_clean(s):
+    return re.sub(r"[^a-z]", "", (s or "").lower())
+
+
+def _file_author(fams):
+    """First-author surname lowercased, with 'etal' appended when there is
+    more than one author: ['Dixon','Nijemeisland'] -> 'dixonetal'."""
+    if not fams:
+        return ""
+    return _surname_clean(fams[0]) + ("etal" if len(fams) > 1 else "")
+
+
+def _citekey_authors(fams):
+    """3-letter surname prefixes for one or two authors (Dixon,Nijemeisland ->
+    'DixNij'); for three or more, the first author's prefix followed by the
+    initials of the rest ('DixSMR'), mirroring the existing key style."""
+    pre = lambda s: _surname_clean(s)[:3].capitalize()
+    ini = lambda s: _surname_clean(s)[:1].upper()
+    if not fams:
+        return ""
+    if len(fams) <= 2:
+        return "".join(pre(f) for f in fams)
+    return pre(fams[0]) + "".join(ini(f) for f in fams[1:])
+
+
+def fetch_crossref(doi, email):
+    """Crossref metadata (the `message` object) for a DOI, or {} on any error
+    -- best-effort, like the rest of the script."""
+    url = (CROSSREF.format(doi=urllib.parse.quote(doi))
+           + "?mailto=" + urllib.parse.quote(email))
+    try:
+        with _get(url) as r:
+            return json.load(r).get("message") or {}
+    except Exception:
+        return {}
+
+
+def _title_abbrv(title):
+    """Lowercase shortform of a journal/book title: initials of its
+    significant words ('Ind. Eng. Chem. Res.' -> 'iecr'); a single-word title
+    is truncated ('Nature' -> 'natur')."""
+    import html
+    words = [w for w in re.findall(r"[A-Za-z]+", html.unescape(title or ""))
+             if w.lower() not in _ABBR_STOP]
+    if not words:
+        return ""
+    if len(words) == 1:
+        return words[0][:5].lower()
+    return "".join(w[0] for w in words).lower()
+
+
+def _pub_year(meta):
+    for k in ("published", "published-print", "issued",
+              "published-online", "created"):
+        dp = (meta.get(k) or {}).get("date-parts") or [[None]]
+        if dp[0] and dp[0][0]:
+            return int(dp[0][0])
+    return None
+
+
+def autoname(meta):
+    """Build (stem, citekey) = (YYYYabbrvNNN-author, PrefYY) from Crossref
+    metadata, or (None, None) when the essentials (year, author, title) are
+    missing so the caller can fall back to a plain stem."""
+    year = _pub_year(meta)
+    people = meta.get("author") or meta.get("editor") or []
+    fams = [p["family"] for p in people if p.get("family")]
+    if not (year and fams):
+        return None, None
+    typ = (meta.get("type") or "").lower()
+    is_book = any(t in typ for t in ("book", "monograph", "reference"))
+    if is_book:
+        title = ((meta.get("container-title") or [None])[0]
+                 or (meta.get("title") or [None])[0])
+        nnn = ""
+    else:
+        title = ((meta.get("short-container-title") or [None])[0]
+                 or (meta.get("container-title") or [None])[0])
+        nnn = (re.sub(r"\D", "", (meta.get("page") or "").split("-")[0])
+               or re.sub(r"\D", "", meta.get("article-number") or ""))
+    abbrv = _title_abbrv(title)
+    if not abbrv:
+        return None, None
+    stem = safe_stem("%d%s%s-%s" % (year, abbrv, nnn, _file_author(fams)))
+    return stem, "%s%02d" % (_citekey_authors(fams), year % 100)
+
+
+def fetch_bibtex(doi, citekey):
+    """A BibTeX entry for the DOI from Crossref, re-keyed to `citekey`; None on
+    error."""
+    url = BIBTEX_XFORM.format(doi=urllib.parse.quote(doi))
+    try:
+        req = urllib.request.Request(
+            url, headers={"User-Agent": USER_AGENT,
+                          "Accept": "application/x-bibtex"})
+        with _OPENER.open(req, timeout=TIMEOUT) as r:
+            bib = r.read().decode("utf-8", "ignore").strip()
+    except Exception:
+        return None
+    if citekey and bib:
+        bib = re.sub(r"(@\w+\s*\{)[^,]+,", r"\1" + citekey + ",", bib, count=1)
+    return bib or None
+
+
 def parse_inputs(args, file):
     raw = regroup_cli(args)
     if file:
@@ -255,13 +651,13 @@ def parse_inputs(args, file):
                     raw.append(line)
     items = []
     for entry in raw:
-        # split on whitespace; a trailing token (no scheme, no '/') is the stem
+        # split on whitespace; a trailing token (no scheme, no '/') is the stem.
+        # When absent, stem stays None -> the main loop auto-names it from
+        # bibliographic metadata (or a path-derived fallback).
         toks = entry.split()
         src = toks[0]
         stem = toks[1] if len(toks) > 1 else None
         kind, value = classify(src)
-        if not stem:
-            stem = safe_stem(value) if kind == "doi" else url_stem(value)
         items.append((kind, value, stem))
     return items
 
@@ -280,7 +676,19 @@ def main():
                     help="contact email required by the Unpaywall API")
     ap.add_argument("--delay", type=float, default=1.0,
                     help="seconds to wait between requests (be polite)")
+    ap.add_argument("--browser", dest="browser", action="store_true", default=None,
+                    help="for publishers behind a JS/Cloudflare bot wall (ACS), "
+                         "fall back to a headless Chrome that clears the check and "
+                         "fetches the PDF (default: on when Chrome is installed)")
+    ap.add_argument("--no-browser", dest="browser", action="store_false",
+                    help="never use the headless-browser fallback")
+    ap.add_argument("--bib", metavar="FILE",
+                    help="append a BibTeX entry (re-keyed ABCNN) for each saved "
+                         "DOI to FILE")
     args = ap.parse_args()
+
+    # Default the browser fallback on iff a Chrome/Chromium is available.
+    use_browser = find_chrome() is not None if args.browser is None else args.browser
 
     items = parse_inputs(args.sources, args.file)
     if not items:
@@ -291,8 +699,19 @@ def main():
     for i, (kind, value, stem) in enumerate(items):
         if i:
             time.sleep(args.delay)
+        # Resolve an auto name when no explicit stem was given, and grab a
+        # citekey for --bib. DOIs use Crossref metadata; a URL or a metadata
+        # miss falls back to a path/DOI-derived stem.
+        citekey = None
+        if stem is None or args.bib:
+            meta = fetch_crossref(value, args.email) if kind == "doi" else {}
+            auto_stem, citekey = autoname(meta)
+            if stem is None:
+                stem = auto_stem or (safe_stem(value) if kind == "doi"
+                                     else url_stem(value))
         dest = os.path.join(args.outdir, stem + ".pdf")
-        print(f"[{i + 1}/{len(items)}] {kind}: {value}  -> {stem}.pdf")
+        print(f"[{i + 1}/{len(items)}] {kind}: {value}  -> {stem}.pdf"
+              + (f"   [{citekey}]" if citekey else ""))
         if os.path.exists(dest):
             print(f"    already present: {dest}")
             got.append(value)
@@ -300,6 +719,7 @@ def main():
         try:
             if kind == "doi":
                 pdf_url, landing = find_oa_pdf(value, args.email)
+                pub_pdf = publisher_pdf_url(value)
                 status, path = ("html", None)
                 # 1) Try the Unpaywall open-access PDF, if any.
                 if pdf_url:
@@ -307,6 +727,16 @@ def main():
                         status, path = save_from_url(pdf_url, dest)
                     except Exception as e:
                         print(f"    OA PDF url failed ({e})")
+                # 1b) Try a known publisher's direct 'Open PDF' endpoint (ACS,
+                #     ...). Best effort: succeeds only from a browser-cleared
+                #     session, but otherwise yields the exact URL to save below.
+                if status != "pdf" and pub_pdf:
+                    print(f"    trying publisher PDF: {pub_pdf}")
+                    try:
+                        status, path = save_from_url(
+                            pub_pdf, dest, referer="https://doi.org/" + value)
+                    except Exception as e:
+                        print(f"    publisher PDF url failed ({e})")
                 # 2) Fall back to resolving the DOI through the publisher page
                 #    and digging the PDF out of it (doi.org -> abstract ->
                 #    stamp.jsp -> getPDF iframe). Works for IEEE on an
@@ -319,8 +749,19 @@ def main():
                     except Exception as e:
                         print(f"    publisher fetch failed ({e})")
                         status, path = ("html", landing)
-                    if status != "pdf":
-                        path = landing  # report the landing page for manual fetch
+                # 3) Headless-browser fallback for a known JS/Cloudflare-walled
+                #    publisher (ACS): clears the bot check, then fetches the PDF
+                #    with the browser's own TLS fingerprint -- the one path a
+                #    scripted client cannot take.
+                pub_landing = publisher_landing_url(value)
+                if status != "pdf" and use_browser and pub_pdf and pub_landing:
+                    print(f"    trying headless browser: {pub_landing}")
+                    if browser_fetch_pdf(pub_landing, pub_pdf, dest):
+                        status, path = ("pdf", dest)
+                if status != "pdf":
+                    # report the most actionable URL: a publisher's direct
+                    # 'Open PDF' link if known, else the doi.org landing.
+                    path = pub_pdf or landing
             else:
                 status, path = save_from_url(value, dest, referer=value)
         except Exception as e:
@@ -331,10 +772,25 @@ def main():
         if status == "pdf":
             print(f"    saved: {path}")
             got.append(value)
+            if args.bib and kind == "doi":
+                bib = fetch_bibtex(value, citekey)
+                if bib:
+                    with open(args.bib, "a") as bf:
+                        bf.write(bib.rstrip() + "\n\n")
+                    print(f"    bib: appended {citekey or '(crossref key)'} "
+                          f"to {args.bib}")
+                else:
+                    print("    bib: no BibTeX from Crossref")
         else:
-            print(f"    could not extract a PDF; saved wrapper for inspection: {path}")
-            print("    (the page likely renders the PDF in JavaScript; use the")
-            print("     browser's Print-to-PDF, or a headless browser, for this one)")
+            if path and path.startswith("http"):
+                # No file saved; `path` is the best URL to fetch by hand.
+                print(f"    could not fetch a PDF automatically.")
+                print(f"    open in a browser already signed in / past the")
+                print(f"    publisher's bot check, then save: {path}")
+            else:
+                print(f"    could not extract a PDF; saved wrapper for inspection: {path}")
+                print("    (the page likely renders the PDF in JavaScript; use the")
+                print("     browser's Print-to-PDF, or a headless browser, for this one)")
             manual.append((value, path))
 
     print("\nSummary")
