@@ -299,6 +299,20 @@ PUBLISHERS = {
                    # citation_pdf_url rather than templated (no 'pdf' key).
         "landing": "https://doi.org/{doi}",
     },
+    "10.1080/": {  # Taylor & Francis (Atypon, like Wiley)
+        "landing": "https://www.tandfonline.com/doi/full/{doi}",
+        "pdf": "https://www.tandfonline.com/doi/pdf/{doi}?download=true",
+    },
+    "10.1007/": {  # Springer (articles, chapters and books)
+        "landing": "https://doi.org/{doi}",
+        "pdf": "https://link.springer.com/content/pdf/{doi}.pdf",
+    },
+    "10.1515/": {  # De Gruyter (often OA; PDF discovered or via Unpaywall)
+        "landing": "https://doi.org/{doi}",
+    },
+    "10.3390/": {  # MDPI (open access; PDF via citation_pdf_url / Unpaywall)
+        "landing": "https://doi.org/{doi}",
+    },
 }
 
 
@@ -975,7 +989,10 @@ def main():
                 #    fingerprint -- the one path a scripted client cannot take.
                 if status != "pdf" and use_browser and pub_landing:
                     print(f"    trying headless browser: {pub_landing}")
-                    saved = browser_fetch_pdf(pub_landing, pub_pdf, dest,
+                    # Prefer a publisher template, else the Unpaywall OA PDF
+                    # (refetched in-browser to get past a cookie/bot wall), else
+                    # discover it from the page.
+                    saved = browser_fetch_pdf(pub_landing, pub_pdf or pdf_url, dest,
                                               seed_profile=args.profile,
                                               html_dest=dest[:-4] + ".mhtml")
                     if saved:
