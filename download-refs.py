@@ -38,6 +38,12 @@ persistent profile, then reuse that cleared session:
     python3 download-refs.py --profile ~/.cache/refdl -f refs.txt
     # subsequent ScienceDirect refs now go through (until the cookie expires)
 
+When a cleared page has no fetchable PDF at all -- an HTML-only chapter, or a
+scanned-document JS viewer whose PDF endpoint is behind a second bot check --
+the whole page is saved instead as a self-contained MHTML archive
+(<stem>.mhtml: text + figures in one file), which is enough for reading and
+citations even when the publisher offers no downloadable PDF.
+
 It never bypasses authentication or a paywall: it only fetches what the
 machine it runs on is already entitled to (open PDF, or institutional IP
 auth). A page whose PDF is built purely in JavaScript (a blob with no
@@ -459,19 +465,24 @@ def _seed_profile(src, dst):
 
 
 def browser_fetch_pdf(landing_url, pdf_url, dest, chrome=None, verbose=True,
-                      seed_profile=None):
-    """Fetch the article PDF through a headless Chrome that first clears the bot
-    check on `landing_url`. `pdf_url` may be None -- then the PDF link is
-    discovered from the cleared page's citation_pdf_url. `seed_profile` is a
-    persistent profile holding a session cleared by hand (--solve), copied in so
-    an interactive checkbox carries over. Returns True on a saved PDF.
-    Best-effort: returns False (never raises) if Chrome is missing or the page
-    can't be cleared."""
+                      seed_profile=None, html_dest=None):
+    """Save the article through a headless Chrome that first clears the bot
+    check on `landing_url`. `pdf_url` may be None -- the PDF link is then
+    discovered from the cleared page (citation_pdf_url meta, or a labelled
+    'Download PDF' anchor). When no fetchable PDF exists and `html_dest` is
+    given, the whole cleared page is saved there as a self-contained MHTML
+    archive (text + figures), which is the only option for HTML-only or
+    scanned-viewer articles (e.g. some ScienceDirect items). `seed_profile` is
+    a persistent profile holding a session cleared by hand (--solve), copied in
+    so an interactive checkbox carries over.
+
+    Returns the saved file path (the PDF `dest`, or `html_dest` for an archive),
+    or None. Best-effort: never raises."""
     chrome = chrome or find_chrome()
     if not chrome:
         if verbose:
             print("    browser fallback: no Chrome/Chromium found")
-        return False
+        return None
     profile = tempfile.mkdtemp(prefix="refdl-chrome-")
     if seed_profile and os.path.isdir(seed_profile):
         _seed_profile(seed_profile, profile)
@@ -514,7 +525,7 @@ def browser_fetch_pdf(landing_url, pdf_url, dest, chrome=None, verbose=True,
         if not port:
             if verbose:
                 print("    browser fallback: Chrome did not start a debug port")
-            return False
+            return None
         tabs = json.load(urllib.request.urlopen(
             "http://127.0.0.1:%d/json" % port, timeout=10))
         page = next((t for t in tabs if t.get("type") == "page"), None)
@@ -539,63 +550,101 @@ def browser_fetch_pdf(landing_url, pdf_url, dest, chrome=None, verbose=True,
                 break
         if not cleared and verbose:
             print("    browser fallback: bot check did not clear; trying fetch anyway")
-        # Discover the PDF URL from the cleared page when no static template is
-        # known (e.g. ScienceDirect's tokenized link via citation_pdf_url).
+        # Resolve the PDF URL when no static template is known: the page's
+        # citation_pdf_url meta (most publishers), else a labelled "Download
+        # PDF"/"View PDF" anchor rendered in the page (e.g. ScienceDirect's
+        # scanned-doc viewer).
         if not pdf_url:
             pdf_url = cdp.eval(
                 "(()=>{const m=document.querySelector("
                 "'meta[name=\"citation_pdf_url\"]');return m?m.content:'';})()")
-            if not pdf_url:
-                if verbose:
-                    print("    browser fallback: no PDF link found on the page "
-                          "(bot check unsolved? run --solve)")
-                return False
-            if verbose:
-                print("    browser fallback: discovered PDF %s" % pdf_url)
-        # Method 1: same-origin fetch() from inside the cleared page -> base64
-        # bytes. Fast and clean, but a strict Content-Security-Policy
-        # (connect-src) on the article page can block it (e.g. Wiley).
-        js = ("(async()=>{try{const r=await fetch(%r,{credentials:'include'});"
-              "if(!r.ok)return 'ERR:'+r.status;"
-              "const b=new Uint8Array(await r.arrayBuffer());"
-              "if(b.length>4&&!(b[0]==37&&b[1]==80))return 'NOTPDF';"  # %P
-              "let s='';for(let i=0;i<b.length;i++)s+=String.fromCharCode(b[i]);"
-              "return 'OK:'+btoa(s);}catch(e){return 'EXC:'+e;}})()") % pdf_url
-        val = cdp.eval(js, await_promise=True)
-        if val.startswith("OK:"):
-            data = base64.b64decode(val[3:])
-            if _is_pdf(data):
-                _write(dest, data)
-                return True
-        elif verbose:
-            print("    browser fallback: fetch returned %s; trying download"
-                  % (val[:40] or "nothing"))
+        if not pdf_url:
+            pdf_url = cdp.eval(
+                "(()=>{for(const a of document.querySelectorAll('a[href]')){"
+                "const t=((a.textContent||'')+' '+(a.getAttribute('aria-label')"
+                "||'')).toLowerCase();"
+                "if(/pdf/.test(t)&&/download|view/.test(t)&&/\\/pdf/i.test(a.href))"
+                "return a.href;}return '';})()")
+        if pdf_url and verbose:
+            print("    browser fallback: PDF link %s" % pdf_url)
 
-        # Method 2: navigate to the PDF and capture the download. Downloads are
-        # not subject to the page's CSP, so this works where fetch() is blocked.
-        dldir = os.path.join(profile, "dl")
-        os.makedirs(dldir, exist_ok=True)
-        cdp.call("Browser.setDownloadBehavior",
-                 {"behavior": "allow", "downloadPath": dldir})
-        cdp.call("Page.navigate", {"url": pdf_url})
-        for _ in range(80):
-            time.sleep(0.5)
-            done = [f for f in os.listdir(dldir) if not f.endswith(".crdownload")]
-            if done:
-                fp = os.path.join(dldir, done[0])
-                if os.path.getsize(fp) > 0:
-                    data = open(fp, "rb").read()
-                    if _is_pdf(data):
-                        _write(dest, data)
-                        return True
+        if pdf_url:
+            # Method 1: same-origin fetch() from inside the cleared page ->
+            # base64 bytes. Fast and clean, but a strict Content-Security-Policy
+            # (connect-src) on the article page can block it (e.g. Wiley).
+            js = ("(async()=>{try{const r=await fetch(%r,{credentials:'include'});"
+                  "if(!r.ok)return 'ERR:'+r.status;"
+                  "const b=new Uint8Array(await r.arrayBuffer());"
+                  "if(b.length>4&&!(b[0]==37&&b[1]==80))return 'NOTPDF';"  # %P
+                  "let s='';for(let i=0;i<b.length;i++)s+=String.fromCharCode(b[i]);"
+                  "return 'OK:'+btoa(s);}catch(e){return 'EXC:'+e;}})()") % pdf_url
+            val = cdp.eval(js, await_promise=True)
+            if val.startswith("OK:"):
+                data = base64.b64decode(val[3:])
+                if _is_pdf(data):
+                    _write(dest, data)
+                    return dest
+            elif verbose:
+                print("    browser fallback: fetch returned %s; trying download"
+                      % (val[:40] or "nothing"))
+            # Method 2: navigate to the PDF and capture the download. Downloads
+            # are not subject to the page's CSP, so this works where fetch() is
+            # blocked.
+            dldir = os.path.join(profile, "dl")
+            os.makedirs(dldir, exist_ok=True)
+            cdp.call("Browser.setDownloadBehavior",
+                     {"behavior": "allow", "downloadPath": dldir})
+            cdp.call("Page.navigate", {"url": pdf_url})
+            for _ in range(80):
+                time.sleep(0.5)
+                done = [f for f in os.listdir(dldir) if not f.endswith(".crdownload")]
+                if done:
+                    fp = os.path.join(dldir, done[0])
+                    if os.path.getsize(fp) > 0:
+                        data = open(fp, "rb").read()
+                        if _is_pdf(data):
+                            _write(dest, data)
+                            return dest
+                        break
+
+        # No fetchable PDF (HTML-only chapter, scanned viewer, or a PDF endpoint
+        # behind a second bot check). Save the whole cleared page as a
+        # self-contained MHTML archive -- text + figures in one file, enough for
+        # reading and citations.
+        if html_dest and cleared:
+            # Methods above may have navigated away to the PDF endpoint; return
+            # to the article and expand a "show all references" control first.
+            cdp.call("Page.navigate", {"url": landing_url})
+            for _ in range(40):
+                time.sleep(0.75)
+                if (cdp.eval("document.readyState") in ("interactive", "complete")
+                        and "just a moment" not in cdp.eval("document.title").lower()):
                     break
+            try:
+                cdp.eval(
+                    "(()=>{for(const e of document.querySelectorAll('button,a,span'))"
+                    "{const t=(e.textContent||'').toLowerCase();"
+                    "if(/all references|show references|view all ref/.test(t))"
+                    "e.click();}window.scrollTo(0,document.body.scrollHeight);})()")
+                time.sleep(2)
+            except Exception:
+                pass
+            snap = cdp.call("Page.captureSnapshot", {"format": "mhtml"})
+            data = (snap.get("result") or {}).get("data")
+            if data:
+                _write(html_dest, data.encode("utf-8"))
+                if verbose:
+                    print("    browser fallback: saved HTML archive (no PDF "
+                          "available)")
+                return html_dest
+
         if verbose:
-            print("    browser fallback: no PDF via fetch or download")
-        return False
+            print("    browser fallback: no PDF or HTML archive obtained")
+        return None
     except Exception as e:
         if verbose:
             print("    browser fallback failed (%s)" % e)
-        return False
+        return None
     finally:
         if cdp:
             cdp.close()
@@ -907,8 +956,12 @@ def main():
                 # 2) Fall back to resolving the DOI through the publisher page
                 #    and digging the PDF out of it (doi.org -> abstract ->
                 #    stamp.jsp -> getPDF iframe). Works for IEEE on an
-                #    IP-authenticated network; best-effort elsewhere.
-                if status != "pdf":
+                #    IP-authenticated network; best-effort elsewhere. Skipped for
+                #    known bot-walled publishers -- their doi.org page is just a
+                #    challenge (a useless wrapper); the browser fallback (3) owns
+                #    them.
+                pub_landing = publisher_landing_url(value)
+                if status != "pdf" and not pub_landing:
                     print(f"    trying publisher page: {landing}")
                     try:
                         status, path = save_from_url("https://doi.org/" + value, dest,
@@ -920,12 +973,13 @@ def main():
                 #    publisher: clears the bot check (reusing a --solve session
                 #    when given), then fetches the PDF with the browser's own TLS
                 #    fingerprint -- the one path a scripted client cannot take.
-                pub_landing = publisher_landing_url(value)
                 if status != "pdf" and use_browser and pub_landing:
                     print(f"    trying headless browser: {pub_landing}")
-                    if browser_fetch_pdf(pub_landing, pub_pdf, dest,
-                                         seed_profile=args.profile):
-                        status, path = ("pdf", dest)
+                    saved = browser_fetch_pdf(pub_landing, pub_pdf, dest,
+                                              seed_profile=args.profile,
+                                              html_dest=dest[:-4] + ".mhtml")
+                    if saved:
+                        status, path = ("pdf", saved)
                 if status != "pdf":
                     # report the most actionable URL: a publisher's direct
                     # 'Open PDF' link if known, else the doi.org landing.
@@ -938,7 +992,9 @@ def main():
             continue
 
         if status == "pdf":
-            print(f"    saved: {path}")
+            note = " (HTML archive -- no PDF available)" \
+                if str(path).endswith(".mhtml") else ""
+            print(f"    saved: {path}{note}")
             got.append(value)
             if args.bib and kind == "doi":
                 bib = fetch_bibtex(value, citekey)
