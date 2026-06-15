@@ -160,6 +160,10 @@ def _write(dest, data):
     os.replace(tmp, dest)
 
 
+def _is_pdf(data):
+    return data[:4] == b"%PDF"
+
+
 def _unescape(url):
     return url.replace("&amp;", "&")
 
@@ -238,7 +242,7 @@ def save_from_url(url, dest, referer=None, _depth=0, _seen=None):
         final_url = r.geturl()
         ctype = r.headers.get_content_type()
 
-    if data[:4] == b"%PDF":
+    if _is_pdf(data):
         _write(dest, data)
         return ("pdf", dest)
 
@@ -257,36 +261,45 @@ def save_from_url(url, dest, referer=None, _depth=0, _seen=None):
 
     # Unknown content type but not HTML; save as-is for inspection.
     _write(dest, data)
-    return ("pdf", dest) if data[:4] == b"%PDF" else ("html", dest)
+    return ("pdf", dest) if _is_pdf(data) else ("html", dest)
+
+
+# Publishers fronted by a JS / Cloudflare bot wall, keyed on DOI registrant.
+# 'landing' is the article page on the publisher's host (where the bot check
+# clears); 'pdf' is the direct download endpoint a browser's 'Open PDF' button
+# hits. Both are .format(doi=...) templates. To support a new publisher, add
+# one entry here -- no other code changes.
+PUBLISHERS = {
+    "10.1021/": {  # American Chemical Society
+        "landing": "https://pubs.acs.org/doi/{doi}",
+        "pdf": "https://pubs.acs.org/doi/pdf/{doi}?ref=article_openPDF",
+    },
+    "10.1002/": {  # Wiley Online Library
+        "landing": "https://onlinelibrary.wiley.com/doi/{doi}",
+        "pdf": "https://onlinelibrary.wiley.com/doi/pdfdirect/{doi}?download=true",
+    },
+}
+
+
+def _publisher_url(doi, kind):
+    """The 'landing' or 'pdf' URL for a known-publisher DOI, else None. A
+    scripted client can only fetch 'pdf' from a session the publisher's bot
+    check has already cleared (a cf_clearance cookie bound to the browser's TLS
+    fingerprint); the headless-browser fallback does that, and the bare URL is
+    also reported for a one-click manual save when automation is off."""
+    d = doi.lower()
+    for prefix, urls in PUBLISHERS.items():
+        if d.startswith(prefix):
+            return urls[kind].format(doi=doi)
+    return None
 
 
 def publisher_pdf_url(doi):
-    """The direct 'download PDF' endpoint for publishers fronted by a JS /
-    Cloudflare bot wall, keyed on the DOI registrant. Returns None if unknown.
-
-    This is the URL a browser's 'Open PDF' button hits. A script can fetch it
-    only from a session the publisher's bot check has already cleared (a
-    cf_clearance cookie bound to a real browser's TLS fingerprint), so it is
-    used as a best-effort attempt and, when that fails, reported as the exact
-    URL to save by hand -- one click, no digging through the landing page."""
-    d = doi.lower()
-    if d.startswith("10.1021/"):            # American Chemical Society
-        return "https://pubs.acs.org/doi/pdf/" + doi + "?ref=article_openPDF"
-    if d.startswith("10.1002/"):            # Wiley Online Library
-        return ("https://onlinelibrary.wiley.com/doi/pdfdirect/" + doi
-                + "?download=true")
-    return None
+    return _publisher_url(doi, "pdf")
 
 
 def publisher_landing_url(doi):
-    """The article landing page on the publisher's own host (same origin as
-    publisher_pdf_url), used to clear a bot check before the PDF fetch."""
-    d = doi.lower()
-    if d.startswith("10.1021/"):            # American Chemical Society
-        return "https://pubs.acs.org/doi/" + doi
-    if d.startswith("10.1002/"):            # Wiley Online Library
-        return "https://onlinelibrary.wiley.com/doi/" + doi
-    return None
+    return _publisher_url(doi, "landing")
 
 
 # ---------------------------------------------------------------------------
@@ -393,6 +406,13 @@ class _CDP:
             if msg.get("id") == mid:
                 return msg
 
+    def eval(self, expression, await_promise=False):
+        """Evaluate JS in the page; return the result value as a string (or '')."""
+        r = self.call("Runtime.evaluate",
+                      {"expression": expression, "returnByValue": True,
+                       "awaitPromise": await_promise})
+        return r.get("result", {}).get("result", {}).get("value") or ""
+
     def close(self):
         try:
             self.sock.close()
@@ -464,9 +484,7 @@ def browser_fetch_pdf(landing_url, pdf_url, dest, chrome=None, verbose=True):
         cleared = False
         for _ in range(40):
             time.sleep(0.75)
-            r = cdp.call("Runtime.evaluate",
-                         {"expression": "document.title", "returnByValue": True})
-            title = (r.get("result", {}).get("result", {}).get("value") or "")
+            title = cdp.eval("document.title")
             if title and "just a moment" not in title.lower():
                 cleared = True
                 break
@@ -481,13 +499,10 @@ def browser_fetch_pdf(landing_url, pdf_url, dest, chrome=None, verbose=True):
               "if(b.length>4&&!(b[0]==37&&b[1]==80))return 'NOTPDF';"  # %P
               "let s='';for(let i=0;i<b.length;i++)s+=String.fromCharCode(b[i]);"
               "return 'OK:'+btoa(s);}catch(e){return 'EXC:'+e;}})()") % pdf_url
-        r = cdp.call("Runtime.evaluate",
-                     {"expression": js, "awaitPromise": True,
-                      "returnByValue": True})
-        val = (r.get("result", {}).get("result", {}).get("value") or "")
+        val = cdp.eval(js, await_promise=True)
         if val.startswith("OK:"):
             data = base64.b64decode(val[3:])
-            if data[:4] == b"%PDF":
+            if _is_pdf(data):
                 _write(dest, data)
                 return True
         elif verbose:
@@ -508,7 +523,7 @@ def browser_fetch_pdf(landing_url, pdf_url, dest, chrome=None, verbose=True):
                 fp = os.path.join(dldir, done[0])
                 if os.path.getsize(fp) > 0:
                     data = open(fp, "rb").read()
-                    if data[:4] == b"%PDF":
+                    if _is_pdf(data):
                         _write(dest, data)
                         return True
                     break
@@ -628,6 +643,16 @@ def _title_abbrv(title):
     return "".join(w[0] for w in words).lower()
 
 
+def _first(meta, *keys):
+    """First non-empty meta[key][0] across keys -- Crossref list fields like
+    container-title are single-element lists. Returns None if none are set."""
+    for k in keys:
+        v = meta.get(k)
+        if v and v[0]:
+            return v[0]
+    return None
+
+
 def _pub_year(meta):
     for k in ("published", "published-print", "issued",
               "published-online", "created"):
@@ -649,12 +674,10 @@ def autoname(meta):
     typ = (meta.get("type") or "").lower()
     is_book = any(t in typ for t in ("book", "monograph", "reference"))
     if is_book:
-        title = ((meta.get("container-title") or [None])[0]
-                 or (meta.get("title") or [None])[0])
+        title = _first(meta, "container-title", "title")
         nnn = ""
     else:
-        title = ((meta.get("short-container-title") or [None])[0]
-                 or (meta.get("container-title") or [None])[0])
+        title = _first(meta, "short-container-title", "container-title")
         nnn = (re.sub(r"\D", "", (meta.get("page") or "").split("-")[0])
                or re.sub(r"\D", "", meta.get("article-number") or ""))
     abbrv = _title_abbrv(title)
