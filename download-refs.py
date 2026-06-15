@@ -272,6 +272,9 @@ def publisher_pdf_url(doi):
     d = doi.lower()
     if d.startswith("10.1021/"):            # American Chemical Society
         return "https://pubs.acs.org/doi/pdf/" + doi + "?ref=article_openPDF"
+    if d.startswith("10.1002/"):            # Wiley Online Library
+        return ("https://onlinelibrary.wiley.com/doi/pdfdirect/" + doi
+                + "?download=true")
     return None
 
 
@@ -281,6 +284,8 @@ def publisher_landing_url(doi):
     d = doi.lower()
     if d.startswith("10.1021/"):            # American Chemical Society
         return "https://pubs.acs.org/doi/" + doi
+    if d.startswith("10.1002/"):            # Wiley Online Library
+        return "https://onlinelibrary.wiley.com/doi/" + doi
     return None
 
 
@@ -407,14 +412,26 @@ def browser_fetch_pdf(landing_url, pdf_url, dest, chrome=None, verbose=True):
     profile = tempfile.mkdtemp(prefix="refdl-chrome-")
     proc = None
     cdp = None
+    base = [chrome, "--headless=new", "--disable-gpu", "--no-sandbox",
+            "--no-first-run", "--no-default-browser-check",
+            "--disable-dev-shm-usage", "--password-store=basic"]
     try:
         ua = _chrome_ua(chrome)
+        # Warm-up pass: load the landing page with a virtual-time budget so the
+        # non-interactive bot check runs to completion and its clearance cookie
+        # is banked in the profile. The subsequent CDP run reuses that cleared
+        # profile -- some publishers (Wiley) won't clear within a wall-clock
+        # poll but do under virtual time. Best-effort; ignore its result.
+        try:
+            subprocess.run(
+                base + ["--user-data-dir=" + profile, "--user-agent=" + ua,
+                        "--virtual-time-budget=30000", "--dump-dom", landing_url],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=90)
+        except Exception:
+            pass
         proc = subprocess.Popen(
-            [chrome, "--headless=new", "--disable-gpu", "--no-sandbox",
-             "--no-first-run", "--no-default-browser-check",
-             "--disable-dev-shm-usage", "--password-store=basic",
-             "--user-data-dir=" + profile, "--user-agent=" + ua,
-             "--remote-debugging-port=0", "about:blank"],
+            base + ["--user-data-dir=" + profile, "--user-agent=" + ua,
+                    "--remote-debugging-port=0", "about:blank"],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         # Chrome writes the chosen port to DevToolsActivePort once it is up.
         port = None
@@ -455,7 +472,9 @@ def browser_fetch_pdf(landing_url, pdf_url, dest, chrome=None, verbose=True):
                 break
         if not cleared and verbose:
             print("    browser fallback: bot check did not clear; trying fetch anyway")
-        # Same-origin fetch from inside the cleared page -> base64 bytes.
+        # Method 1: same-origin fetch() from inside the cleared page -> base64
+        # bytes. Fast and clean, but a strict Content-Security-Policy
+        # (connect-src) on the article page can block it (e.g. Wiley).
         js = ("(async()=>{try{const r=await fetch(%r,{credentials:'include'});"
               "if(!r.ok)return 'ERR:'+r.status;"
               "const b=new Uint8Array(await r.arrayBuffer());"
@@ -466,15 +485,36 @@ def browser_fetch_pdf(landing_url, pdf_url, dest, chrome=None, verbose=True):
                      {"expression": js, "awaitPromise": True,
                       "returnByValue": True})
         val = (r.get("result", {}).get("result", {}).get("value") or "")
-        if not val.startswith("OK:"):
-            if verbose:
-                print("    browser fallback: fetch returned %s" % (val[:40] or "nothing"))
-            return False
-        data = base64.b64decode(val[3:])
-        if data[:4] != b"%PDF":
-            return False
-        _write(dest, data)
-        return True
+        if val.startswith("OK:"):
+            data = base64.b64decode(val[3:])
+            if data[:4] == b"%PDF":
+                _write(dest, data)
+                return True
+        elif verbose:
+            print("    browser fallback: fetch returned %s; trying download"
+                  % (val[:40] or "nothing"))
+
+        # Method 2: navigate to the PDF and capture the download. Downloads are
+        # not subject to the page's CSP, so this works where fetch() is blocked.
+        dldir = os.path.join(profile, "dl")
+        os.makedirs(dldir, exist_ok=True)
+        cdp.call("Browser.setDownloadBehavior",
+                 {"behavior": "allow", "downloadPath": dldir})
+        cdp.call("Page.navigate", {"url": pdf_url})
+        for _ in range(80):
+            time.sleep(0.5)
+            done = [f for f in os.listdir(dldir) if not f.endswith(".crdownload")]
+            if done:
+                fp = os.path.join(dldir, done[0])
+                if os.path.getsize(fp) > 0:
+                    data = open(fp, "rb").read()
+                    if data[:4] == b"%PDF":
+                        _write(dest, data)
+                        return True
+                    break
+        if verbose:
+            print("    browser fallback: no PDF via fetch or download")
+        return False
     except Exception as e:
         if verbose:
             print("    browser fallback failed (%s)" % e)
