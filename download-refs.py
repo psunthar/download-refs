@@ -726,14 +726,14 @@ def parse_inputs(args, file):
 
 
 def main():
-    here = os.path.dirname(os.path.abspath(__file__))
     ap = argparse.ArgumentParser(
         description="Download reference PDFs from DOIs (Unpaywall OA) and/or URLs.")
     ap.add_argument("sources", nargs="*", help="DOIs and/or URLs")
     ap.add_argument("-f", "--file",
                     help="file with one DOI/URL (optionally 'SRC stem') per line")
-    ap.add_argument("-o", "--outdir", default=os.path.join(here, "refs"),
-                    help="output directory (default: <script dir>/refs)")
+    ap.add_argument("-o", "--outdir", default="refs",
+                    help="output directory (default: ./refs, under the current "
+                         "working directory)")
     ap.add_argument("-e", "--email",
                     default=os.environ.get("UNPAYWALL_EMAIL", "p.sunthar@iitb.ac.in"),
                     help="contact email required by the Unpaywall API")
