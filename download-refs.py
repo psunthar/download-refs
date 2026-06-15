@@ -26,9 +26,17 @@ headless Chrome: it loads the article landing page (where the non-interactive
 JS challenge auto-clears), then runs a same-origin fetch() of the PDF from
 inside that page, so the bytes come down over the browser's own fingerprint
 and cookies. Enabled by default when Chrome/Chromium is installed; disable
-with --no-browser. Publisher PDF/landing URL patterns live in
-publisher_pdf_url() / publisher_landing_url() -- add a registrant there to
-extend coverage.
+with --no-browser. Publisher landing/PDF URL patterns live in the PUBLISHERS
+registry -- add a registrant there to extend coverage.
+
+Some publishers (e.g. Elsevier / ScienceDirect) use an *interactive* bot
+check -- a checkbox headless Chrome cannot click. Clear it once by hand into a
+persistent profile, then reuse that cleared session:
+
+    python3 download-refs.py --profile ~/.cache/refdl --solve 10.1016/...
+    # a visible browser opens; tick the box, let the page load, close it
+    python3 download-refs.py --profile ~/.cache/refdl -f refs.txt
+    # subsequent ScienceDirect refs now go through (until the cookie expires)
 
 It never bypasses authentication or a paywall: it only fetches what the
 machine it runs on is already entitled to (open PDF, or institutional IP
@@ -278,19 +286,28 @@ PUBLISHERS = {
         "landing": "https://onlinelibrary.wiley.com/doi/{doi}",
         "pdf": "https://onlinelibrary.wiley.com/doi/pdfdirect/{doi}?download=true",
     },
+    "10.1016/": {  # Elsevier ScienceDirect -- interactive bot check (a checkbox
+                   # headless Chrome cannot click): clear it once with --solve,
+                   # then the session carries over. The PDF URL is tokenized per
+                   # article, so it is discovered from the page's
+                   # citation_pdf_url rather than templated (no 'pdf' key).
+        "landing": "https://doi.org/{doi}",
+    },
 }
 
 
 def _publisher_url(doi, kind):
-    """The 'landing' or 'pdf' URL for a known-publisher DOI, else None. A
-    scripted client can only fetch 'pdf' from a session the publisher's bot
-    check has already cleared (a cf_clearance cookie bound to the browser's TLS
-    fingerprint); the headless-browser fallback does that, and the bare URL is
-    also reported for a one-click manual save when automation is off."""
+    """The 'landing' or 'pdf' URL for a known-publisher DOI, else None (also
+    None when a publisher has no static 'pdf' template -- it is discovered from
+    the page). A scripted client can only fetch 'pdf' from a session the
+    publisher's bot check has already cleared (a cf_clearance cookie bound to
+    the browser's TLS fingerprint); the headless-browser fallback does that,
+    and the bare URL is also reported for a one-click manual save."""
     d = doi.lower()
     for prefix, urls in PUBLISHERS.items():
         if d.startswith(prefix):
-            return urls[kind].format(doi=doi)
+            tmpl = urls.get(kind)
+            return tmpl.format(doi=doi) if tmpl else None
     return None
 
 
@@ -420,16 +437,44 @@ class _CDP:
             pass
 
 
-def browser_fetch_pdf(landing_url, pdf_url, dest, chrome=None, verbose=True):
-    """Fetch `pdf_url` through a headless Chrome that first clears the bot
-    check on `landing_url`. Returns True on a saved PDF. Best-effort: returns
-    False (never raises) if Chrome is missing or the page can't be cleared."""
+# Files that carry a cleared session (cookies + the os_crypt key that decrypts
+# them) from a persistent seed profile into a fresh working copy.
+_SEED_FILES = ("Local State", "Default/Cookies", "Default/Cookies-wal",
+               "Default/Network/Cookies", "Default/Network/Cookies-wal")
+
+
+def _seed_profile(src, dst):
+    """Copy a manually-cleared session from a persistent seed profile into the
+    throwaway working profile, so an interactive bot check solved once (via
+    --solve) carries into the headless fetch. Best-effort per file."""
+    for sub in _SEED_FILES:
+        s = os.path.join(src, sub)
+        if os.path.exists(s):
+            d = os.path.join(dst, sub)
+            os.makedirs(os.path.dirname(d), exist_ok=True)
+            try:
+                shutil.copy2(s, d)
+            except Exception:
+                pass
+
+
+def browser_fetch_pdf(landing_url, pdf_url, dest, chrome=None, verbose=True,
+                      seed_profile=None):
+    """Fetch the article PDF through a headless Chrome that first clears the bot
+    check on `landing_url`. `pdf_url` may be None -- then the PDF link is
+    discovered from the cleared page's citation_pdf_url. `seed_profile` is a
+    persistent profile holding a session cleared by hand (--solve), copied in so
+    an interactive checkbox carries over. Returns True on a saved PDF.
+    Best-effort: returns False (never raises) if Chrome is missing or the page
+    can't be cleared."""
     chrome = chrome or find_chrome()
     if not chrome:
         if verbose:
             print("    browser fallback: no Chrome/Chromium found")
         return False
     profile = tempfile.mkdtemp(prefix="refdl-chrome-")
+    if seed_profile and os.path.isdir(seed_profile):
+        _seed_profile(seed_profile, profile)
     proc = None
     cdp = None
     base = [chrome, "--headless=new", "--disable-gpu", "--no-sandbox",
@@ -480,16 +525,33 @@ def browser_fetch_pdf(landing_url, pdf_url, dest, chrome=None, verbose=True):
         cdp.call("Page.enable")
         cdp.call("Runtime.enable")
         cdp.call("Page.navigate", {"url": landing_url})
-        # Wait until the Cloudflare interstitial ("Just a moment...") is gone.
+        # Wait until the bot-check interstitial is gone AND the DOM is parsed --
+        # the title is set early in <head> while the page is still "loading", so
+        # gate on readyState too or a later <meta> (citation_pdf_url) is missed.
         cleared = False
         for _ in range(40):
             time.sleep(0.75)
             title = cdp.eval("document.title")
-            if title and "just a moment" not in title.lower():
+            state = cdp.eval("document.readyState")
+            if (title and "just a moment" not in title.lower()
+                    and state in ("interactive", "complete")):
                 cleared = True
                 break
         if not cleared and verbose:
             print("    browser fallback: bot check did not clear; trying fetch anyway")
+        # Discover the PDF URL from the cleared page when no static template is
+        # known (e.g. ScienceDirect's tokenized link via citation_pdf_url).
+        if not pdf_url:
+            pdf_url = cdp.eval(
+                "(()=>{const m=document.querySelector("
+                "'meta[name=\"citation_pdf_url\"]');return m?m.content:'';})()")
+            if not pdf_url:
+                if verbose:
+                    print("    browser fallback: no PDF link found on the page "
+                          "(bot check unsolved? run --solve)")
+                return False
+            if verbose:
+                print("    browser fallback: discovered PDF %s" % pdf_url)
         # Method 1: same-origin fetch() from inside the cleared page -> base64
         # bytes. Fast and clean, but a strict Content-Security-Policy
         # (connect-src) on the article page can block it (e.g. Wiley).
@@ -725,6 +787,36 @@ def parse_inputs(args, file):
     return items
 
 
+def solve_session(args):
+    """Open a visible browser on a publisher page so the user can clear an
+    interactive bot check by hand; the session is saved to --profile and the
+    browser flushes its cookies on close. Returns a process exit code."""
+    if not args.profile:
+        print("--solve requires --profile DIR (where the session is saved)")
+        return 2
+    chrome = find_chrome()
+    if not chrome:
+        print("--solve needs Chrome/Chromium installed")
+        return 2
+    tok = args.solve
+    url = tok if is_url(tok) else (publisher_landing_url(normalize_doi(tok))
+                                   or "https://doi.org/" + normalize_doi(tok))
+    os.makedirs(args.profile, exist_ok=True)
+    ua = _chrome_ua(chrome)
+    print("Opening a browser. Solve the 'I am not a robot' check, wait for the\n"
+          "article page to load, then CLOSE the window to save the session.\n"
+          "  %s" % url)
+    # Same profile + UA + cookie store the headless fetch will reuse; headed
+    # (no --headless) so the checkbox is clickable. Blocks until the user
+    # closes the window, which flushes cookies to the profile.
+    subprocess.run([chrome, "--new-window", "--no-first-run",
+                    "--no-default-browser-check", "--password-store=basic",
+                    "--user-data-dir=" + args.profile, "--user-agent=" + ua, url])
+    print("Session saved to %s. Now run with --profile %s (within ~30 min, "
+          "before the clearance expires)." % (args.profile, args.profile))
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser(
         description="Download reference PDFs from DOIs (Unpaywall OA) and/or URLs.")
@@ -748,7 +840,19 @@ def main():
     ap.add_argument("--bib", metavar="FILE",
                     help="append a BibTeX entry (re-keyed ABCNN) for each saved "
                          "DOI to FILE")
+    ap.add_argument("--profile", metavar="DIR",
+                    help="persistent Chrome profile holding a bot-check session "
+                         "cleared with --solve; reused for the browser fallback "
+                         "(needed for publishers with an interactive checkbox, "
+                         "e.g. ScienceDirect)")
+    ap.add_argument("--solve", metavar="DOI_OR_URL",
+                    help="open a VISIBLE browser on this DOI/URL so you can click "
+                         "the 'I am not a robot' check, then CLOSE it; the cleared "
+                         "session is saved to --profile for subsequent runs")
     args = ap.parse_args()
+
+    if args.solve:
+        return solve_session(args)
 
     # Default the browser fallback on iff a Chrome/Chromium is available.
     use_browser = find_chrome() is not None if args.browser is None else args.browser
@@ -813,13 +917,14 @@ def main():
                         print(f"    publisher fetch failed ({e})")
                         status, path = ("html", landing)
                 # 3) Headless-browser fallback for a known JS/Cloudflare-walled
-                #    publisher (ACS): clears the bot check, then fetches the PDF
-                #    with the browser's own TLS fingerprint -- the one path a
-                #    scripted client cannot take.
+                #    publisher: clears the bot check (reusing a --solve session
+                #    when given), then fetches the PDF with the browser's own TLS
+                #    fingerprint -- the one path a scripted client cannot take.
                 pub_landing = publisher_landing_url(value)
-                if status != "pdf" and use_browser and pub_pdf and pub_landing:
+                if status != "pdf" and use_browser and pub_landing:
                     print(f"    trying headless browser: {pub_landing}")
-                    if browser_fetch_pdf(pub_landing, pub_pdf, dest):
+                    if browser_fetch_pdf(pub_landing, pub_pdf, dest,
+                                         seed_profile=args.profile):
                         status, path = ("pdf", dest)
                 if status != "pdf":
                     # report the most actionable URL: a publisher's direct
