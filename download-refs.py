@@ -66,8 +66,8 @@ where YYYY is the publication year, abbrv a lowercase journal/book shortform
 for books), and author the first-author surname (lowercase, '+etal' when
 there is more than one author). The matching BibTeX key is PrefYY -- 3-letter
 surname prefixes plus the two-digit year (e.g. DixNij01) -- echoing the
-existing refs/ naming. Pass --bib FILE to append a re-keyed Crossref BibTeX
-entry per saved DOI.
+existing refs/ naming. Pass --bib [FILE] to append a re-keyed Crossref BibTeX
+entry per saved DOI; with no FILE, it defaults to <outdir>/references.bib.
 
     10.1109/JPROC.2014.2317451                                  lawder2014
     10.1021/ie001035a                                           # auto-named
@@ -900,9 +900,10 @@ def main():
                          "fetches the PDF (default: on when Chrome is installed)")
     ap.add_argument("--no-browser", dest="browser", action="store_false",
                     help="never use the headless-browser fallback")
-    ap.add_argument("--bib", metavar="FILE",
+    ap.add_argument("--bib", metavar="FILE", nargs="?", const="",
                     help="append a BibTeX entry (re-keyed ABCNN) for each saved "
-                         "DOI to FILE")
+                         "DOI to FILE; with no FILE given, defaults to "
+                         "<outdir>/references.bib")
     ap.add_argument("--profile", metavar="DIR",
                     help="persistent Chrome profile holding a bot-check session "
                          "cleared with --solve; reused for the browser fallback "
@@ -919,6 +920,10 @@ def main():
 
     # Default the browser fallback on iff a Chrome/Chromium is available.
     use_browser = find_chrome() is not None if args.browser is None else args.browser
+
+    # `--bib` with no path -> default to <outdir>/references.bib.
+    if args.bib == "":
+        args.bib = os.path.join(args.outdir, "references.bib")
 
     items = parse_inputs(args.sources, args.file)
     if not items:
