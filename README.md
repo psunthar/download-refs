@@ -13,7 +13,8 @@ Collecting the PDFs for a paper's reference list is slow by hand. Two parts
 are tedious: finding the actual PDF behind each DOI, and naming the saved file
 in a consistent way. This tool does both. It resolves each DOI to a PDF and
 saves it under a predictable name derived from the year, journal, page, and
-authors.
+authors. This gives a unique human redable, meaningfully directory sortable
+filenames.
 
 It never bypasses a paywall or a login. It downloads only what the machine it
 runs on is already entitled to read: an open-access file, or a subscription
@@ -62,8 +63,8 @@ The parts are:
 The matching BibTeX key is `PrefYY`: three-letter surname prefixes followed by
 the two-digit year (`DixNij01` for Dixon and Nijemeisland, 2001; for three or
 more authors, the first prefix followed by the initials of the rest, as in
-`DixSMR17`). Pass `--bib FILE` to append a re-keyed Crossref BibTeX entry for
-each saved DOI.
+`DixSMR17`). The `--bib` option writes a BibTeX file using these keys; see
+**BibTeX output** below.
 
 A second token on a line, or after a DOI on the command line, sets the file
 name explicitly and overrides the automatic name:
@@ -72,6 +73,26 @@ name explicitly and overrides the automatic name:
 10.1109/JPROC.2014.2317451   lawder2014
 10.1021/ie001035a            # auto-named
 ```
+
+## BibTeX output
+
+The `--bib` option appends a Crossref BibTeX entry for each saved DOI, re-keyed
+to the `PrefYY` key described above. The entries collect in one file, so a run
+over a reference list produces a single `.bib` ready for use.
+
+**Default location.** With no path given, `--bib` writes to `references.bib`
+in the output directory: `./refs/references.bib` by default, or
+`<outdir>/references.bib` when `-o` is set. Give a path to write elsewhere.
+
+```bash
+python3 download-refs.py -f refs.txt --bib              # -> refs/references.bib
+python3 download-refs.py -f refs.txt --bib paper.bib    # -> paper.bib
+python3 download-refs.py -f refs.txt -o lit --bib       # -> lit/references.bib
+```
+
+The file is appended to, not overwritten. A DOI whose PDF is already present is
+skipped, so re-running a list does not add duplicate entries. Delete the file
+first for a clean rebuild.
 
 ## How a PDF is obtained
 
@@ -128,6 +149,42 @@ page has no retrievable PDF, the script saves the whole page as a single MHTML
 file (`<name>.mhtml`), with the text and figures together. This is enough for
 reading and for citation, even where the publisher supplies no PDF.
 
+## Examples
+
+Download one open-access article into `./refs`:
+
+```bash
+python3 download-refs.py 10.3390/ma15113754
+# saved: refs/2022mater3754-georgeetal.pdf
+```
+
+Download a reference list and collect a BibTeX file beside the PDFs:
+
+```bash
+python3 download-refs.py --bib -f refs.txt
+# PDFs in ./refs/, entries appended to ./refs/references.bib
+```
+
+A list file holds one DOI or URL per line, with an optional name as a second
+token and `#` for comments:
+
+```
+# refs.txt
+10.1021/ie001035a             # ACS    -> 2001iecr5246-dixonetal.pdf
+10.1002/aic.10089             # Wiley  -> 2004aj906-nijemeislandetal.pdf
+10.1080/10407789608913819     # Taylor & Francis
+10.1515/revce-2017-0059       # De Gruyter (open access, but walled)
+https://ieeexplore.ieee.org/stamp/stamp.jsp?arnumber=6811152   wang2016
+```
+
+For a ScienceDirect entry, clear the interactive check once, then run the list.
+The clearance covers every later `sciencedirect.com` DOI:
+
+```bash
+python3 download-refs.py --profile ~/.cache/refdl --solve "10.1016/s0065-2377(06)31005-8"
+python3 download-refs.py --profile ~/.cache/refdl --bib -f refs.txt
+```
+
 ## Supported publishers
 
 The browser level recognises these publishers by DOI prefix. Adding a new one
@@ -156,7 +213,7 @@ work without a registry entry.
 | `--delay SECONDS` | wait between requests (default 1.0)                            |
 | `--browser`       | force the headless-browser level on                            |
 | `--no-browser`    | never use the headless-browser level                          |
-| `--bib FILE`      | append a re-keyed Crossref BibTeX entry for each saved DOI     |
+| `--bib [FILE]`    | append a re-keyed BibTeX entry per DOI; default `<outdir>/references.bib` |
 | `--profile DIR`   | a persistent browser profile holding a `--solve` session       |
 | `--solve DOI_OR_URL` | open a visible browser to clear an interactive check        |
 
@@ -179,3 +236,12 @@ work without a registry entry.
 - `browser_fetch_pdf` — the headless-browser level, with a small DevTools
   client (`_CDP`) written on the standard library alone.
 - `solve_session` — opens the visible browser for `--solve`.
+
+## Licence
+
+© 2026 P. Sunthar. Licensed under the Creative Commons
+Attribution-NonCommercial-ShareAlike 4.0 International licence (CC BY-NC-SA
+4.0). See the `LICENSE` file or
+<https://creativecommons.org/licenses/by-nc-sa/4.0/>. In brief: the work may
+be shared and adapted for non-commercial purposes, with attribution, and any
+derivative must carry the same licence.
