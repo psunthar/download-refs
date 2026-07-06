@@ -21,10 +21,11 @@ Coverage map (ladder rung -> test class):
   the ladder wired together (levels 1-2)  -> SaveFromUrlLadderTests
   main() level ordering / fall-through    -> MainLadderOrderingTests
   auto-naming of the existing corpus      -> NamingTests
-  live end-to-end (opt-in)                -> LiveAnnualReviewsIntegrationTest
+
+This suite is entirely offline. For a LIVE end-to-end check that really
+downloads one real DOI per publisher, see the separate `smoke_test.py`.
 
 Run:  python3 -m unittest test_download_refs -v
-      DOWNLOAD_REFS_NET=1 python3 -m unittest test_download_refs -v   # + live
 """
 
 import contextlib
@@ -569,29 +570,6 @@ class NamingTests(unittest.TestCase):
         self.assertEqual(dr._pub_year({
             "issued": {"date-parts": [[1999]]}}), 1999)     # falls back to issued
         self.assertIsNone(dr._pub_year({}))
-
-
-# --- opt-in live end-to-end ------------------------------------------------
-
-@unittest.skipUnless(os.environ.get("DOWNLOAD_REFS_NET") == "1",
-                     "set DOWNLOAD_REFS_NET=1 to run the live network test "
-                     "(needs entitlement/IP auth to Annual Reviews)")
-class LiveAnnualReviewsIntegrationTest(unittest.TestCase):
-    """Reproduces the real Annual Reviews download through the generic Atypon
-    path, browser fallback disabled, proving the direct route works on its own."""
-
-    def test_generic_atypon_download(self):
-        import subprocess
-        with tempfile.TemporaryDirectory() as out:
-            subprocess.run(
-                ["python3", os.path.join(_HERE, "download-refs.py"),
-                 "--no-browser", "--outdir", out,
-                 "10.1146/annurev.matsci.33.011403.113718"],
-                check=True, timeout=180)
-            pdfs = [f for f in os.listdir(out) if f.endswith(".pdf")]
-            self.assertTrue(pdfs, "no PDF downloaded")
-            with open(os.path.join(out, pdfs[0]), "rb") as f:
-                self.assertEqual(f.read(4), b"%PDF")
 
 
 if __name__ == "__main__":

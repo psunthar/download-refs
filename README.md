@@ -254,21 +254,29 @@ more work without any entry.
 
 ## Tests
 
-A characterisation test suite, `test_download_refs.py`, pins down every level of
-the download ladder and every supported publisher, so a later change can be
-checked against the journals that already work. It uses only the standard
-library (`unittest`) and runs offline by standing in for the network, so no
-downloads happen during a normal run:
+There are two test files, answering two different questions. Both use only the
+standard library (`unittest`).
+
+**`test_download_refs.py` — offline.** A characterisation suite that pins down
+every level of the download ladder and every supported publisher, so a later
+change can be checked against the journals that already work. It stands in for
+the network, so no downloads happen and the result is the same everywhere:
 
 ```bash
 python3 -m unittest test_download_refs -v
 ```
 
-One further test performs a real download and is skipped unless opted in (it
-needs a live, entitled connection to the publisher):
+**`smoke_test.py` — live.** One real DOI per publisher (taken from an existing
+reference list, all previously downloaded by this script), each actually fetched
+and checked to be a real PDF. This confirms the live publisher endpoints still
+behave. It needs a network connection and the same access the tool itself
+relies on (institutional network for paywalled publishers, Chrome for the
+bot-walled ones, and a pre-cleared `--solve` profile for ScienceDirect):
 
 ```bash
-DOWNLOAD_REFS_NET=1 python3 -m unittest test_download_refs -v
+python3 smoke_test.py                    # every publisher
+python3 -m unittest smoke_test.SmokeTest.test_04_annual_reviews_10_1146  # just one
+SMOKE_PROFILE=~/.cache/refdl python3 smoke_test.py                        # incl. ScienceDirect
 ```
 
 ## Licence

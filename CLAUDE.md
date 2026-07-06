@@ -100,20 +100,25 @@ for a deliberate override (e.g. T&F keeps an explicit entry so its templated
   before substantive prose edits.
 ## Tests
 
-`test_download_refs.py` is a stdlib-`unittest` characterisation suite that pins
-down every rung of the ladder and every supported publisher type, so a change
-can be checked against the journals that already work. It runs **offline** — the
-network primitive `_get` is mocked with canned publisher responses — and covers:
-input parsing; the Unpaywall OA parser; the `PUBLISHERS` URL contract for every
-entry; the `find_embedded_pdf` / `find_pdf_nav_link` / `platform_pdf_url`
-discovery heuristics (IEEE, ACS, generic, Atypon); the `save_from_url` ladder
-end-to-end (incl. the IEEE viewer chain and ACS Open-PDF); `main()` level
-ordering; and `autoname`/citekey against the `refs/` corpus. Run:
+Two stdlib-`unittest` files, answering two different questions — keep them
+separate:
 
-    python3 -m unittest test_download_refs -v
+- **`test_download_refs.py` — offline, deterministic.** Characterises every rung
+  of the ladder and every publisher type by mocking the network primitive `_get`
+  with canned responses, so it checks the *code's logic* and runs anywhere.
+  Covers: input parsing; the Unpaywall OA parser; the `PUBLISHERS` URL contract
+  for every entry; the `find_embedded_pdf` / `find_pdf_nav_link` /
+  `platform_pdf_url` discovery heuristics (IEEE, ACS, generic, Atypon); the
+  `save_from_url` ladder end-to-end (incl. the IEEE viewer chain and ACS
+  Open-PDF); `main()` level ordering; and `autoname`/citekey against the `refs/`
+  corpus. Run: `python3 -m unittest test_download_refs -v`.
+- **`smoke_test.py` — live, end-to-end.** One real DOI per publisher (from
+  `.../cfd/cfm/refs-fetch.txt`, all previously fetched by the script), actually
+  downloaded and checked for `%PDF`. Confirms the *live endpoints* still behave;
+  needs network + entitlement + Chrome, and `SMOKE_PROFILE` (a prior `--solve`
+  session) for Elsevier. Not picked up by `unittest` discovery (filename is not
+  `test*.py`); invoke deliberately. One test method per publisher, so a single
+  one runs in isolation.
 
-One opt-in live test actually downloads (needs an entitled connection) and is
-skipped unless `DOWNLOAD_REFS_NET=1` is set. When adding a publisher or changing
-the ladder, extend this suite so the new case is locked too. A quick manual
-smoke test against a known open-access DOI (e.g. `10.3390/ma15113754`) is still
-useful for the live network path.
+When adding a publisher or changing the ladder, extend **both**: a mocked case in
+the offline suite (logic) and a real DOI in the smoke test (reality).
