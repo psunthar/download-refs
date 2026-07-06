@@ -157,6 +157,13 @@ page has no retrievable PDF, the script saves the whole page as a single MHTML
 file (`<name>.mhtml`), with the text and figures together. This is enough for
 reading and for citation, even where the publisher supplies no PDF.
 
+If you would rather have a PDF, pass `--print-pdf`: the script then renders the
+cleared page to a PDF with the same headless Chrome (`<name>.pdf`), falling back
+to the MHTML archive only when the print comes up empty. Note this is a
+rendering of the web page, not the publisher's typeset article PDF — it reads
+well for an HTML-only chapter, but a scanned-image viewer that loads its pages
+as you scroll may print incompletely, which is why MHTML remains the default.
+
 ## Examples
 
 Download one open-access article into `./refs`:
@@ -225,6 +232,7 @@ more work without any entry.
 | `--delay SECONDS` | wait between requests (default 1.0)                            |
 | `--browser`       | force the headless-browser level on                            |
 | `--no-browser`    | never use the headless-browser level                          |
+| `--print-pdf`     | when no article PDF exists, render the page to PDF via Chrome instead of saving MHTML |
 | `--bib [FILE]`    | append a re-keyed BibTeX entry per DOI; default `<outdir>/references.bib` |
 | `--profile DIR`   | a persistent browser profile holding a `--solve` session       |
 | `--solve DOI_OR_URL` | open a visible browser to clear an interactive check        |

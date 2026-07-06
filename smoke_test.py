@@ -35,6 +35,7 @@ Run:  python3 smoke_test.py                       # every publisher
       SMOKE_PROFILE=~/.cache/refdl python3 smoke_test.py
 """
 
+import importlib.util
 import os
 import re
 import subprocess
@@ -43,6 +44,12 @@ import unittest
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _SCRIPT = os.path.join(_HERE, "download-refs.py")
+
+# Load the (hyphen-named) module so the print-PDF capability test can call
+# browser_fetch_pdf directly.
+_SPEC = importlib.util.spec_from_file_location("download_refs", _SCRIPT)
+_DR = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(_DR)
 
 # One representative DOI per publisher type. All are from refs-fetch.txt and all
 # have been downloaded by this script. (label, DOI, note-on-how-it-is-fetched.)
@@ -110,6 +117,28 @@ def _make_test(label, doi):
 for _i, (_label, _doi, _note) in enumerate(CASES):
     setattr(SmokeTest, "test_%02d_%s" % (_i, _slug(_label)),
             _make_test(_label, _doi))
+
+
+class PrintPdfTest(unittest.TestCase):
+    """`--print-pdf` renders a cleared page to a PDF via Chrome when no
+    downloadable article PDF exists. This check is hermetic -- it drives
+    browser_fetch_pdf against a local file, no network -- but needs Chrome, so it
+    lives with the smoke tests rather than the offline suite."""
+
+    @unittest.skipUnless(_DR.find_chrome(), "needs Chrome/Chromium")
+    def test_print_local_page_to_pdf(self):
+        with tempfile.TemporaryDirectory() as d:
+            page = os.path.join(d, "chapter.html")
+            with open(page, "w") as f:
+                f.write("<html><head><title>Chapter 7</title></head><body>"
+                        "<h1>An HTML-only chapter</h1><p>Body text.</p></body></html>")
+            dest = os.path.join(d, "chapter.pdf")
+            res = _DR.browser_fetch_pdf(
+                "file://" + page, None, dest, print_pdf=True, verbose=False,
+                html_dest=os.path.join(d, "chapter.mhtml"))
+            self.assertEqual(res, dest, "print-pdf did not produce the PDF")
+            with open(dest, "rb") as f:
+                self.assertTrue(f.read(5).startswith(b"%PDF"))
 
 
 if __name__ == "__main__":

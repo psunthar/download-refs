@@ -465,7 +465,8 @@ class MainLadderOrderingTests(unittest.TestCase):
     def test_browser_fallback_used_for_registry_landing_when_direct_fails(self):
         # Elsevier (10.1016): no OA, no templated pdf, doi.org landing is a
         # bot-wall wrapper -> browser fallback owns it.
-        def browser(landing, pdf_hint, dest, seed_profile=None, html_dest=None):
+        def browser(landing, pdf_hint, dest, seed_profile=None, html_dest=None,
+                    print_pdf=False):
             with open(dest, "wb") as f:
                 f.write(FAKE_PDF)
             return dest

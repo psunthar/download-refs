@@ -511,16 +511,18 @@ def _seed_profile(src, dst):
 
 
 def browser_fetch_pdf(landing_url, pdf_url, dest, chrome=None, verbose=True,
-                      seed_profile=None, html_dest=None):
+                      seed_profile=None, html_dest=None, print_pdf=False):
     """Save the article through a headless Chrome that first clears the bot
     check on `landing_url`. `pdf_url` may be None -- the PDF link is then
     discovered from the cleared page (citation_pdf_url meta, or a labelled
-    'Download PDF' anchor). When no fetchable PDF exists and `html_dest` is
-    given, the whole cleared page is saved there as a self-contained MHTML
-    archive (text + figures), which is the only option for HTML-only or
-    scanned-viewer articles (e.g. some ScienceDirect items). `seed_profile` is
-    a persistent profile holding a session cleared by hand (--solve), copied in
-    so an interactive checkbox carries over.
+    'Download PDF' anchor). When no fetchable PDF exists: with `print_pdf`, the
+    cleared page is rendered to a PDF (`dest`) via Chrome's own print, falling
+    back to MHTML if that comes up empty; otherwise, when `html_dest` is given,
+    the whole cleared page is saved there as a self-contained MHTML archive
+    (text + figures), the only option for HTML-only or scanned-viewer articles
+    (e.g. some ScienceDirect items). `seed_profile` is a persistent profile
+    holding a session cleared by hand (--solve), copied in so an interactive
+    checkbox carries over.
 
     Returns the saved file path (the PDF `dest`, or `html_dest` for an archive),
     or None. Best-effort: never raises."""
@@ -657,7 +659,7 @@ def browser_fetch_pdf(landing_url, pdf_url, dest, chrome=None, verbose=True,
         # behind a second bot check). Save the whole cleared page as a
         # self-contained MHTML archive -- text + figures in one file, enough for
         # reading and citations.
-        if html_dest and cleared:
+        if cleared and (print_pdf or html_dest):
             # Methods above may have navigated away to the PDF endpoint; return
             # to the article and expand a "show all references" control first.
             cdp.call("Page.navigate", {"url": landing_url})
@@ -675,14 +677,34 @@ def browser_fetch_pdf(landing_url, pdf_url, dest, chrome=None, verbose=True,
                 time.sleep(2)
             except Exception:
                 pass
-            snap = cdp.call("Page.captureSnapshot", {"format": "mhtml"})
-            data = (snap.get("result") or {}).get("data")
-            if data:
-                _write(html_dest, data.encode("utf-8"))
-                if verbose:
-                    print("    browser fallback: saved HTML archive (no PDF "
-                          "available)")
-                return html_dest
+            # --print-pdf: render the cleared page itself to a PDF with Chrome.
+            # This is a *rendering* of the web page, not the publisher's typeset
+            # article PDF -- good for an HTML-only chapter, weaker for a
+            # scanned-image viewer that lazy-loads its pages (which is why MHTML
+            # remains the fallback below when the print yields nothing usable).
+            if print_pdf:
+                try:
+                    out = cdp.call("Page.printToPDF", {"printBackground": True})
+                    b64 = (out.get("result") or {}).get("data")
+                    if b64:
+                        data = base64.b64decode(b64)
+                        if _is_pdf(data):
+                            _write(dest, data)
+                            if verbose:
+                                print("    browser fallback: printed page to PDF "
+                                      "(no downloadable article PDF)")
+                            return dest
+                except Exception:
+                    pass
+            if html_dest:
+                snap = cdp.call("Page.captureSnapshot", {"format": "mhtml"})
+                data = (snap.get("result") or {}).get("data")
+                if data:
+                    _write(html_dest, data.encode("utf-8"))
+                    if verbose:
+                        print("    browser fallback: saved HTML archive (no PDF "
+                              "available)")
+                    return html_dest
 
         if verbose:
             print("    browser fallback: no PDF or HTML archive obtained")
@@ -932,6 +954,11 @@ def main():
                          "fetches the PDF (default: on when Chrome is installed)")
     ap.add_argument("--no-browser", dest="browser", action="store_false",
                     help="never use the headless-browser fallback")
+    ap.add_argument("--print-pdf", dest="print_pdf", action="store_true",
+                    help="when a publisher offers no downloadable PDF, render the "
+                         "cleared page to a PDF with headless Chrome instead of "
+                         "saving an MHTML archive (a rendering of the page, not "
+                         "the typeset article PDF; needs the browser level)")
     ap.add_argument("--bib", metavar="FILE", nargs="?", const="",
                     help="append a BibTeX entry (re-keyed ABCNN) for each saved "
                          "DOI to FILE; with no FILE given, defaults to "
@@ -1031,6 +1058,7 @@ def main():
                     # discover it from the page.
                     saved = browser_fetch_pdf(pub_landing, pub_pdf or pdf_url, dest,
                                               seed_profile=args.profile,
+                                              print_pdf=args.print_pdf,
                                               html_dest=dest[:-4] + ".mhtml")
                     if saved:
                         status, path = ("pdf", saved)

@@ -55,8 +55,10 @@ return a PDF (`status != "pdf"`):
    `PUBLISHERS` registry that have a `landing` entry. Loads the page so a
    non-interactive (Cloudflare/JS) check clears, then either a same-origin
    `fetch()` (Method 1) or a navigate-and-capture download (Method 2, used when
-   page CSP blocks fetch, e.g. Wiley). Falls back to saving an MHTML archive
-   when no PDF is fetchable.
+   page CSP blocks fetch, e.g. Wiley). When no PDF is fetchable it falls back to
+   an MHTML archive of the cleared page — or, with `--print-pdf`, renders that
+   page to a PDF via Chrome's `Page.printToPDF` (a *rendering*, not the typeset
+   article PDF; MHTML remains the fallback when the print is empty).
 3. **Hand-cleared session** — `--solve` opens a *visible* browser to clear an
    interactive checkbox (e.g. ScienceDirect) into a `--profile` dir;
    `_seed_profile` copies that cleared session into the throwaway headless
