@@ -107,6 +107,14 @@ plain HTTP client. They succeed for open files, and for sites that allow
 direct access from the running machine's network (for example IEEE on an
 address-authenticated campus network).
 
+A large family of publishers — Taylor & Francis, Annual Reviews, and many
+society journals — run on the same **Atypon/Literatum** platform, whose article
+page is built in JavaScript and so carries no PDF link a plain client can see.
+The script recognises the platform from the page itself and constructs the
+standard PDF address it always uses (`/doi/pdf/<doi>`), so these download at
+this direct level — without a browser, and without needing a per-publisher
+entry.
+
 ### 2. Headless browser
 
 Many publishers place a bot check in front of their pages, such as a
@@ -200,8 +208,12 @@ is a single entry in the `PUBLISHERS` table near the top of the script.
 | `10.1515` | De Gruyter             | open access, but walled to scripts      |
 | `10.3390` | MDPI                   | open access, but walled to scripts      |
 
-Other DOIs still pass through the direct level, and through Unpaywall, so many
-work without a registry entry.
+Beyond this table, publishers on the **Atypon/Literatum** platform — Taylor &
+Francis above, but also Annual Reviews (`10.1146`) and many society journals —
+are recognised from the page itself at the direct level (see level 1 above) and
+download from the standard `/doi/pdf/<doi>` address without their own entry.
+Other DOIs still pass through the direct level and through Unpaywall, so many
+more work without any entry.
 
 ## Options
 
@@ -233,9 +245,31 @@ work without a registry entry.
 - `autoname` — builds the file name and BibTeX key from Crossref metadata.
 - `save_from_url` — the direct download, including publisher viewer pages that
   embed the PDF in an iframe.
+- `platform_pdf_url` — recognises the Atypon/Literatum platform from a landing
+  page and constructs its `/doi/pdf/<doi>` address, covering that whole family
+  at the direct level.
 - `browser_fetch_pdf` — the headless-browser level, with a small DevTools
   client (`_CDP`) written on the standard library alone.
 - `solve_session` — opens the visible browser for `--solve`.
+
+## Tests
+
+A characterisation test suite, `test_download_refs.py`, pins down every level of
+the download ladder and every supported publisher, so a later change can be
+checked against the journals that already work. It uses only the standard
+library (`unittest`) and runs offline by standing in for the network, so no
+downloads happen during a normal run:
+
+```bash
+python3 -m unittest test_download_refs -v
+```
+
+One further test performs a real download and is skipped unless opted in (it
+needs a live, entitled connection to the publisher):
+
+```bash
+DOWNLOAD_REFS_NET=1 python3 -m unittest test_download_refs -v
+```
 
 ## Licence
 

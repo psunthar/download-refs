@@ -1,0 +1,6 @@
+# Python bytecode
+__pycache__/
+*.pyc
+
+# Default output directory (downloaded PDFs / wrappers / bib)
+refs/

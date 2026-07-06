@@ -237,6 +237,36 @@ def find_pdf_nav_link(html, base_url):
     return None
 
 
+# A large family of publishers -- Taylor & Francis, Annual Reviews, and many
+# society journals -- run on the Atypon/Literatum platform. Their article page
+# is rendered in JavaScript, so the *static* HTML a scripted client receives
+# carries no PDF link at all (find_embedded_pdf / find_pdf_nav_link come up
+# empty). But every Atypon host serves the PDF from one stable, un-tokenised
+# path -- /doi/pdf/<doi> -- the same endpoint the Taylor & Francis PUBLISHERS
+# entry hard-codes. Recognising the platform from its page shell lets us
+# construct that URL for the whole family, so an Atypon publisher works without
+# its own registry entry. Detection markers are Atypon's page-builder classes
+# ("pb-page", the "mainTemplate" root id) and its asset path ("/pb-assets/").
+_ATYPON_MARKERS = ('pb-page', 'id="mainTemplate"', '/pb-assets/', 'literatum')
+
+
+def platform_pdf_url(html, base_url):
+    """A platform-templated PDF URL for a JS-rendered landing page whose PDF
+    link is absent from the static HTML (currently Atypon/Literatum), else None.
+
+    The DOI is recovered from the landing URL itself -- on these hosts the path
+    embeds it (/doi/<doi> or /content/journals/<doi>) -- so no separate DOI
+    argument is needed. Best-effort like the other finders: a wrong guess just
+    fails the subsequent fetch and the caller falls through."""
+    if not any(m in html for m in _ATYPON_MARKERS):
+        return None
+    p = urllib.parse.urlparse(base_url)
+    m = re.search(r'(10\.\d{4,9}/[^?#\s]+)', urllib.parse.unquote(p.path))
+    if not m or '/doi/pdf/' in p.path.lower():
+        return None
+    return "%s://%s/doi/pdf/%s?download=true" % (p.scheme, p.netloc, m.group(1))
+
+
 def save_from_url(url, dest, referer=None, _depth=0, _seen=None):
     """Download `url` to `dest`, following publisher wrappers to the PDF.
 
@@ -263,7 +293,9 @@ def save_from_url(url, dest, referer=None, _depth=0, _seen=None):
     looks_html = ctype in ("text/html", "application/xhtml+xml") or b"<" in data[:200]
     if looks_html:
         html = data.decode("utf-8", "ignore")
-        link = find_embedded_pdf(html, final_url) or find_pdf_nav_link(html, final_url)
+        link = (find_embedded_pdf(html, final_url)
+                or find_pdf_nav_link(html, final_url)
+                or platform_pdf_url(html, final_url))
         if link and link not in _seen:
             status, path = save_from_url(link, dest, referer=final_url,
                                          _depth=_depth + 1, _seen=_seen)
